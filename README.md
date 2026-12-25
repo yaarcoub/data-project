@@ -1,195 +1,120 @@
-# Olist Data Warehouse
+# Olist E-commerce Data Warehouse
 
-## Data Engineering Project Documentation
+A PostgreSQL data warehouse that turns the raw CSV files of Olist, a Brazilian e-commerce marketplace, into data that answers business questions. It follows the **Medallion Architecture**: Bronze, Silver, Gold.
 
-> **Project scope:** Build an analytical data warehouse using the Olist
-> Brazilian E-Commerce dataset.
+## Objective
 
-------------------------------------------------------------------------
+Help management understand the business and make better decisions, using SQL queries or dashboards.
 
-## 1. Project Overview
+| Who | What they want to know |
+|---|---|
+| Management | Is the business growing? |
+| Sales | Which products and categories earn the most? |
+| Marketing | Who are the customers, and do they come back? |
+| Product | Which products perform well or poorly? |
+| Seller management | Which sellers perform best? |
+| Finance | How much money is collected, and how do customers pay? |
+| Customer experience | Are customers satisfied? |
+| Logistics | Are orders delivered on time? |
 
-### 1.1 Objective
+## Architecture
 
-The objective of this project is to design and build a centralized
-**Data Warehouse** that transforms raw e-commerce data into reliable
-information for business analysis and decision-making.
+![High-level architecture](/images/High_Level_Architecture.png)
 
-The warehouse will bring together data about orders, customers,
-products, sellers, payments, and reviews.
+| Layer | Purpose | Objects | Processing |
+|---|---|---|---|
+| **Bronze** | Keep the raw data | Tables | Batch full load (truncate and insert), no transformations |
+| **Silver** | Clean and integrate | Tables | Batch full load, cleansing, derived columns, enrichment |
+| **Gold** | Serve the business | Views (star schema) | No load: views query Silver directly |
 
-### 1.2 Business Analysis Goals
+Power BI is the consumption tool shown in the design.
 
-The Data Warehouse should make it possible to investigate the following
-business areas:
+## Data flow
 
-  Business area         Example analysis
-  --------------------- ----------------------------------------------
-  Sales performance     Revenue, order volume, and sales trends
-  Customer behaviour    Purchasing patterns and customer activity
-  Product performance   Best-selling products and product categories
-  Payment methods       Payment types, values, and instalments
-  Seller performance    Sales and order activity by seller
-  Customer reviews      Review scores and customer satisfaction
+![Data flow](/images/data_flow.png)
 
-These areas define the main analytical goals of the project. Specific
-business questions and metrics will be defined during the data
-exploration and modeling stages.
+## Source data
 
-------------------------------------------------------------------------
+Olist provides nine CSV files.
 
-## 2. Understanding the Source Data
+| File | Content |
+|---|---|
+| `olist_orders_dataset.csv` | Orders, status, purchase and delivery dates |
+| `olist_order_items_dataset.csv` | Items, sellers, prices, freight |
+| `olist_customers_dataset.csv` | Customers and their locations |
+| `olist_products_dataset.csv` | Product attributes and categories |
+| `olist_sellers_dataset.csv` | Sellers and their locations |
+| `olist_order_payments_dataset.csv` | Payment types, values, installments |
+| `olist_order_reviews_dataset.csv` | Review scores and comments |
+| `olist_geolocation_dataset.csv` | ZIP-code prefixes and coordinates |
+| `product_category_name_translation.csv` | Category names in Portuguese and English |
 
-### 2.1 Dataset Description
+How the source files relate to each other:
 
-The project uses the **Olist Brazilian E-Commerce dataset**.
+![Source data model](/images/relation-between-files.jpg)
 
-The `data/` directory contains nine CSV files. These files are the raw
-source data used as input for the Data Warehouse.
+## Gold data model
 
-  --------------------------------------------------------------------------------------------
-                            \# Source file                               Description
-  ---------------------------- ----------------------------------------- ---------------------
-                             1 `olist_orders_dataset.csv`                Orders placed by
-                                                                         customers
+Three dimensions describe *who* and *what*. Three facts record *what happened*.
 
-                             2 `olist_order_items_dataset.csv`           Items purchased in
-                                                                         each order
+![Gold schema](/images/gold_schema.png)
 
-                             3 `olist_customers_dataset.csv`             Customer records and
-                                                                         location identifiers
+| View | One row per |
+|---|---|
+| `gold.dim_customer` | customer record |
+| `gold.dim_product` | product |
+| `gold.dim_seller` | seller |
+| `gold.fact_sales` | order item |
+| `gold.fact_orders` | order |
+| `gold.fact_payments` | payment record |
 
-                             4 `olist_products_dataset.csv`              Product attributes
-                                                                         and category
-                                                                         information
+Details are in the [Gold layer documentation](/docs/data_catalog.md).
 
-                             5 `olist_sellers_dataset.csv`               Seller records and
-                                                                         location identifiers
+## Business coverage
 
-                             6 `olist_order_payments_dataset.csv`        Payment details for
-                                                                         orders
+| Area | Example question | Status in Gold |
+|---|---|---|
+| Sales | What are the sales by month? | Supported |
+| Customers | How many customers buy again? | Supported |
+| Products | Which categories earn the most? | Supported, except review scores |
+| Sellers | Which sellers sell the most? | Supported |
+| Payments | Which payment method is most used? | Supported |
+| Delivery | What share of orders arrive late? | Supported, except the link with reviews |
+| Customer satisfaction | What is the average review score? | **Not yet available**: reviews are not in Gold |
 
-                             7 `olist_order_reviews_dataset.csv`         Customer reviews and
-                                                                         review scores
+## Key indicators
 
-                             8 `olist_geolocation_dataset.csv`           ZIP-code prefix
-                                                                         geographical
-                                                                         coordinates
+| Indicator | Definition |
+|---|---|
+| Product revenue | Sum of item prices |
+| Freight value | Sum of freight values |
+| Total orders | Count of distinct orders |
+| Average order value | Product revenue / number of orders |
+| Cancellation rate | Canceled orders / all orders × 100 |
+| Repeat customer rate | Customers with more than one order / all customers × 100 |
+| Delivery duration | Delivery date minus purchase date |
+| Late delivery rate | Late delivered orders / delivered orders × 100 |
 
-                             9 `product_category_name_translation.csv`   Product category name
-                                                                         translations
-  --------------------------------------------------------------------------------------------
+## Example query
 
-### 2.2 Relationships Between the Source Files
+Average order value for delivered orders:
 
-Before designing the Data Warehouse, we need to understand how the
-source datasets relate to one another.
+```sql
+SELECT SUM(price) / COUNT(DISTINCT order_id) AS average_order_value
+FROM gold.fact_sales
+WHERE order_status = 'delivered';
+```
 
-The relationships are established through shared identifiers, such as:
+## Rules to read results correctly
 
--   `order_id`
--   `customer_id`
--   `product_id`
--   `seller_id`
--   `customer_unique_id`
--   `geolocation_zip_code_prefix`
+- Canceled orders are not completed sales. State whether a figure covers delivered orders or all orders.
+- Count people with `customer_unique_id`, not `customer_id`.
+- An order can have several items, sellers and payments. Aggregate each fact separately before combining them.
+- A missing delivery date is not zero days.
+- Reviews belong to orders, so a review cannot be assigned reliably to one product in a multi-product order.
 
-The diagram below provides an overview of the relationships between the
-Olist source files.
+## Next steps
 
-![Relationships between Olist
-datasets](images/relation-between-files.jpg)
-
-**Why this step matters**
-
-Understanding the source relationships helps us to:
-
--   Identify primary keys and foreign keys.
--   Understand how records from different files can be joined.
--   Detect one-to-many and potentially many-to-many relationships.
--   Avoid unintended row duplication when joining datasets.
--   Prepare a suitable analytical data model.
-
-> **Important:** The source data model and the Data Warehouse model are
-> not necessarily the same. We will study the source relationships
-> first, then design fact and dimension tables that support the business
-> analysis goals.
-
-------------------------------------------------------------------------
-
-## 3. Project Workflow
-
-The project will be developed progressively using the Medallion
-Architecture.
-
-  ------------------------------------------------------------------------
-                         Stage Layer / activity      Main responsibility
-  ---------------------------- --------------------- ---------------------
-                             1 Data exploration      Inspect files,
-                                                     columns, data types,
-                                                     relationships, and
-                                                     data quality
-
-                             2 Bronze layer          Ingest and preserve
-                                                     the raw source data
-
-                             3 Silver layer          Clean, standardize,
-                                                     validate, and
-                                                     integrate the data
-
-                             4 Gold layer            Create analytical
-                                                     fact and dimension
-                                                     tables
-
-                             5 Data analysis         Use SQL to answer
-                                                     business questions
-                                                     and calculate metrics
-  ------------------------------------------------------------------------
-
-### 3.1 Bronze --- Raw Data
-
-Load the source CSV files into the data platform while preserving the
-original values and structure as much as possible.
-
-### 3.2 Silver --- Cleaned and Integrated Data
-
-Improve data quality by handling missing values, duplicates,
-inconsistent formats, and invalid records. Integrate related datasets
-where appropriate.
-
-### 3.3 Gold --- Business-Ready Data
-
-Create analytical models, including fact and dimension tables, designed
-to support reporting and business analysis.
-
-------------------------------------------------------------------------
-
-## 4. Initial Deliverables
-
-At the end of the project, we aim to have:
-
--   A documented understanding of the Olist source datasets.
--   A data ingestion process.
--   Bronze, Silver, and Gold data layers.
--   A documented Data Warehouse schema.
--   Fact and dimension tables.
--   SQL queries that answer the business questions.
--   Data quality checks and documentation of the transformations.
-
-------------------------------------------------------------------------
-
-## 5. Immediate Next Step
-
-**Start with data exploration.**
-
-Before loading or transforming the data, inspect each CSV file:
-
-1.  List its columns and data types.
-2.  Count the number of rows.
-3.  Identify candidate primary keys.
-4.  Check missing values and duplicate records.
-5.  Examine the relationships between identifiers.
-6.  Record initial observations and potential data quality issues.
-
-This exploration will provide the information needed to design the
-ingestion process and the Data Warehouse model.
+1. Load order reviews through Bronze and Silver, then add them to Gold.
+2. Decide whether geolocation should enrich the customer and seller dimensions.
+3. Build the Power BI dashboards.

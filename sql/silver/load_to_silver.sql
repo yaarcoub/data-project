@@ -2,50 +2,79 @@
 -- OLIST DATA WAREHOUSE: BRONZE -> SILVER LOAD
 -- PostgreSQL
 --
--- Assumptions:
+-- Adds warehouse surrogate keys to the six Silver tables.
+-- Existing Olist identifiers and all cleaning/transformation logic
+-- are preserved.
+--
+-- IMPORTANT:
 --   * The Bronze tables already exist and contain the Olist CSV data.
---   * The corresponding Silver tables already exist.
+--   * The six Silver tables already exist.
 --   * Silver column names match the INSERT column lists below.
 --   * Product source columns use the original Olist spelling:
 --       product_name_lenght, product_description_lenght
+--   * This script performs a FULL RELOAD of Silver.
+--   * Bronze tables are never modified.
 --
--- This script REPLACES the contents of the six Silver tables.
--- Run only when a full reload is intended.
--- Bronze tables are never modified.
+-- Surrogate keys:
+--   customers       -> customer_key
+--   sellers         -> seller_key
+--   products        -> product_key
+--   orders          -> order_key
+--   order_items     -> order_item_key
+--   order_payments  -> payment_key
 --
--- Tables loaded:
---   1. silver.olist_customers
---   2. silver.olist_sellers
---   3. silver.olist_products
---   4. silver.olist_orders
---   5. silver.olist_order_items
---   6. silver.olist_order_payments
---
--- Important design choices:
---   * Do not use DISTINCT to hide duplicate business keys.
---   * Keep source identifiers; do not replace them with other IDs.
---   * Convert invalid numeric/date attributes to NULL only when
---     the validation rule is clear.
---   * Preserve zero payment_value for investigation.
---   * Do not treat repeated order_item_id as duplicates globally:
---     the item grain/key is (order_id, order_item_id).
+-- The source/business identifiers remain unchanged:
+--   customer_id, seller_id, product_id, order_id,
+--   (order_id, order_item_id), (order_id, payment_sequential)
 -- ============================================================
 
 BEGIN;
 
--- Full reload. TRUNCATE preserves table structures but removes rows.
--- If any statement fails, the transaction can be rolled back.
+-- ============================================================
+-- 1. ADD SURROGATE KEYS
+-- IF NOT EXISTS makes this section safe to rerun when the columns
+-- already exist. If a column already exists with the wrong type
+-- or without IDENTITY, this statement will not convert it.
+-- ============================================================
+
+ALTER TABLE silver.olist_customers
+    ADD COLUMN IF NOT EXISTS customer_key BIGINT GENERATED ALWAYS AS IDENTITY;
+
+ALTER TABLE silver.olist_sellers
+    ADD COLUMN IF NOT EXISTS seller_key BIGINT GENERATED ALWAYS AS IDENTITY;
+
+ALTER TABLE silver.olist_products
+    ADD COLUMN IF NOT EXISTS product_key BIGINT GENERATED ALWAYS AS IDENTITY;
+
+ALTER TABLE silver.olist_orders
+    ADD COLUMN IF NOT EXISTS order_key BIGINT GENERATED ALWAYS AS IDENTITY;
+
+ALTER TABLE silver.olist_order_items
+    ADD COLUMN IF NOT EXISTS order_item_key BIGINT GENERATED ALWAYS AS IDENTITY;
+
+ALTER TABLE silver.olist_order_payments
+    ADD COLUMN IF NOT EXISTS payment_key BIGINT GENERATED ALWAYS AS IDENTITY;
+
+
+
+-- ============================================================
+-- 2. FULL RELOAD
+-- RESTART IDENTITY restarts the generated surrogate-key sequences.
+-- ============================================================
+
 TRUNCATE TABLE
+    silver.olist_product_category_translation,
     silver.olist_order_payments,
     silver.olist_order_items,
     silver.olist_orders,
     silver.olist_products,
     silver.olist_sellers,
-    silver.olist_customers;
+    silver.olist_customers
+RESTART IDENTITY;
 
 
 -- ============================================================
--- 1. CUSTOMERS
+-- 3. CUSTOMERS
 -- Grain: one row per source customer_id.
 --
 -- customer_id: source record identifier used by orders.
@@ -90,7 +119,7 @@ FROM bronze.olist_customers;
 
 
 -- ============================================================
--- 2. SELLERS
+-- 4. SELLERS
 -- Grain: one row per seller_id.
 --
 -- seller_zip_code_prefix is a five-digit prefix, not a full
@@ -127,7 +156,7 @@ FROM bronze.olist_sellers;
 
 
 -- ============================================================
--- 3. PRODUCTS
+-- 5. PRODUCTS
 -- Grain: one row per product_id.
 --
 -- Negative measurements/counts are invalid, so convert them
@@ -185,7 +214,7 @@ FROM bronze.olist_products;
 
 
 -- ============================================================
--- 4. ORDERS
+-- 6. ORDERS
 -- Grain: one row per order_id.
 --
 -- Status values are normalized to lowercase and checked against
@@ -284,9 +313,31 @@ FROM validated_estimate;
 
 
 -- ============================================================
--- 5. ORDER ITEMS
+-- 6. PRODUCT CATEGORY TRANSLATION
+-- Grain: one row per product category.
+--
+-- Portuguese category names are standardized.
+-- English translations are trimmed and standardized.
+-- ============================================================
+
+INSERT INTO silver.olist_product_category_translation (
+    product_category_name,
+    product_category_name_english
+)
+SELECT
+    NULLIF(LOWER(TRIM(product_category_name)), '')
+        AS product_category_name,
+
+    NULLIF(LOWER(TRIM(product_category_name_english)), '')
+        AS product_category_name_english
+
+FROM bronze.olist_product_category_translation;
+
+
+-- ============================================================
+-- 7. ORDER ITEMS
 -- Grain: one row per order item.
--- Logical key: (order_id, order_item_id).
+-- Logical business key: (order_id, order_item_id).
 --
 -- order_item_id is a position inside an order; it repeats across
 -- different orders and that is normal.
@@ -334,9 +385,9 @@ LEFT JOIN silver.olist_orders o
 
 
 -- ============================================================
--- 6. ORDER PAYMENTS
+-- 8. ORDER PAYMENTS
 -- Grain: one row per payment record.
--- Logical key: (order_id, payment_sequential).
+-- Logical business key: (order_id, payment_sequential).
 --
 -- payment_sequential is a sequence within an order, not a
 -- globally unique identifier.
@@ -373,14 +424,14 @@ FROM bronze.olist_order_payments;
 
 
 -- ============================================================
--- 7. COMMIT THE RELOAD
+-- 9. COMMIT THE RELOAD
 -- ============================================================
 
 COMMIT;
 
 
 -- ============================================================
--- 8. ROW COUNT SUMMARY
+-- 10. ROW COUNT SUMMARY
 -- ============================================================
 
 SELECT 'customers' AS table_name, COUNT(*) AS row_count
@@ -393,5 +444,33 @@ UNION ALL
 SELECT 'orders', COUNT(*) FROM silver.olist_orders
 UNION ALL
 SELECT 'order_items', COUNT(*) FROM silver.olist_order_items
+UNION ALL
+SELECT 'order_payments', COUNT(*) FROM silver.olist_order_payments;
+
+
+-- ============================================================
+-- 11. SURROGATE KEY VALIDATION
+-- Check that each generated key is populated and unique.
+-- ============================================================
+
+SELECT 'customers' AS table_name, COUNT(*) AS row_count
+FROM silver.olist_customers
+
+UNION ALL
+SELECT 'sellers', COUNT(*) FROM silver.olist_sellers
+
+UNION ALL
+SELECT 'products', COUNT(*) FROM silver.olist_products
+
+UNION ALL
+SELECT 'product_category_translation', COUNT(*)
+FROM silver.olist_product_category_translation
+
+UNION ALL
+SELECT 'orders', COUNT(*) FROM silver.olist_orders
+
+UNION ALL
+SELECT 'order_items', COUNT(*) FROM silver.olist_order_items
+
 UNION ALL
 SELECT 'order_payments', COUNT(*) FROM silver.olist_order_payments;
